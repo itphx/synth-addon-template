@@ -26,8 +26,9 @@ Declarative) in the Synth repository: <https://gitverse.ru/itphx/synth>.
 ## What an add-on can declare and install
 
 An add-on describes its declarative resources in the **`synth.pack` → `provides`**
-manifest (an MCP server and/or skills), and the Helm chart installs them into a Synth
-instance with a hook Job (`autoInstall`) through the reference installer `scripts/install-into-synth.mjs`:
+manifest (an MCP server, skills and/or UI panels), and the Helm chart installs them
+into a Synth instance with a hook Job (`autoInstall`) through the reference installer
+`scripts/install-into-synth.mjs`:
 
 > **Single `synth.pack` manifest.** JSON in the repository root (no extension in the
 > name) — shared by **all** extension classes and content packs; the class is set by
@@ -38,11 +39,16 @@ instance with a hook Job (`autoInstall`) through the reference installer `script
 ```json
 "provides": {
   "mcp": { "name": "synth-addon-example", "transport": "http", "port": 7100, "path": "/mcp", "description": "…" },
-  "skills": [{ "name": "example", "path": "skills/example" }]
+  "skills": [{ "name": "example", "path": "skills/example" }],
+  "ui": {
+    "basePath": "/",
+    "singleTab": true,
+    "panels": [{ "id": "main", "title": "Panel", "path": "/", "scope": "global" }]
+  }
 }
 ```
 
-Both fields are optional, hence **three kinds of add-ons**:
+The fields `mcp`/`skills` are optional, hence **three kinds of add-ons**:
 
 | Kind | `provides` | Values |
 |---|---|---|
@@ -54,7 +60,21 @@ An add-on **without a service** is a fully valid case: Deployment/Service/PVC/
 Ingress are not rendered, and the Job installs the resources (when there is no
 image, the skill files and the installer are taken from a ConfigMap). Installation is
 idempotent (a repeated `helm upgrade` updates the config rather than duplicating
-it). Details — [docs/contract.md](./docs/en/contract.md) §4.1–4.2 and [docs/deployment.md](./docs/en/deployment.md) "Auto-install of resources".
+it).
+
+**Add-on UI panels — `provides.ui`.** An add-on can expose its panels to the Synth
+workspace: `basePath` + `panels[]` (`id`, `title`, `icon?`, `path`,
+`scope: 'global'|'project'|'session'`), plus the opt-in `singleTab`: one add-on button
+on the rail and one tab `addon-<pack>`, where panels are entry points/routes inside
+it (by default — a tab per panel). The UI is served **through the Synth proxy**
+`/api/v2/addons/<name>/ui/*` (no own origin or login needed); the `uiBaseUrl`
+address is set by ADMIN in Synth (it is not in the manifest); embedding — an `iframe` +
+the `postMessage` bridge (`synth:hello` → `synth:context` → `synth:theme`) and three
+environment states: `standalone`, `hosted`, `embedded`. Details —
+[docs/contract.md](./docs/en/contract.md) §4.2.
+
+Contract and deployment — [docs/contract.md](./docs/en/contract.md) §4.1–4.3 and
+[docs/deployment.md](./docs/en/deployment.md) "Auto-install of resources".
 
 ## Stack
 
@@ -89,7 +109,7 @@ TypeScript (strict, ESM, NodeNext), [pnpm workspaces](https://pnpm.io/workspaces
    - `packages/example-lib` → `packages/<your-library>`, `package.json` →
      `@itphx/synth-addon-<your>-lib`; update the `workspace:*` import in the service;
    - `synth.pack` → your own `name`, `host`, `contracts`, `description`,
-     **`provides`** (MCP/skills; no resources — remove the field);
+     **`provides`** (MCP/skills/UI panels; no resources — remove the field);
    - the `SYNTH_ADDON_*` env prefix → your own (for example, `SYNTH_TG_*`);
    - the Helm chart `charts/synth-addon` → `charts/<your-chart>`, update `name` in
      `Chart.yaml` and `_helpers.tpl`.

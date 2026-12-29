@@ -93,7 +93,7 @@ The `Signed-off-by:` line is required; pull requests without it cannot be accept
 
 `synth.pack` (JSON in the repository root, no file extension) is the single
 extension manifest: it declares `kind`, `host`, `contracts` and `provides`
-(MCP servers and/or skills).
+(MCP servers, skills and/or UI panels).
 
 - If you change the add-on **composition** — add/remove an MCP server or a skill,
   change `kind`/`host`/`contracts` — update `synth.pack` **and** its `version`.

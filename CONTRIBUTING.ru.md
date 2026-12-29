@@ -91,8 +91,8 @@ git commit -s -m "feat: ..."
 ## Манифест `synth.pack`
 
 `synth.pack` (JSON в корне репозитория, без расширения в имени) — единый манифест
-расширения: объявляет `kind`, `host`, `contracts` и `provides` (MCP-серверы и/или
-скиллы).
+расширения: объявляет `kind`, `host`, `contracts` и `provides` (MCP-серверы,
+скиллы и/или UI-панели).
 
 - Если меняется **состав** add-on'а — добавлен/убран MCP-сервер или скилл,
   изменены `kind`/`host`/`contracts` — обновите `synth.pack` **и** его `version`.

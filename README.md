@@ -25,8 +25,9 @@ AD-086 (класс «внешние сервисы-надстройки») и AD
 ## Что аддон умеет объявлять и ставить
 
 Аддон описывает свои декларативные ресурсы в манифесте **`synth.pack` → `provides`**
-(MCP-сервер и/или скиллы), а Helm-чарт ставит их в инстанс Synth hook-Job'ом
-(`autoInstall`) через референсный инсталлятор `scripts/install-into-synth.mjs`:
+(MCP-сервер, скиллы и/или UI-панели), а Helm-чарт ставит их в инстанс Synth
+hook-Job'ом (`autoInstall`) через референсный инсталлятор
+`scripts/install-into-synth.mjs`:
 
 > **Единый манифест `synth.pack`.** JSON в корне репозитория (без расширения в имени)
 > — общий для **всех** классов расширений и контент-паков; класс задаётся полем
@@ -37,11 +38,16 @@ AD-086 (класс «внешние сервисы-надстройки») и AD
 ```json
 "provides": {
   "mcp": { "name": "synth-addon-example", "transport": "http", "port": 7100, "path": "/mcp", "description": "…" },
-  "skills": [{ "name": "example", "path": "skills/example" }]
+  "skills": [{ "name": "example", "path": "skills/example" }],
+  "ui": {
+    "basePath": "/",
+    "singleTab": true,
+    "panels": [{ "id": "main", "title": "Панель", "path": "/", "scope": "global" }]
+  }
 }
 ```
 
-Оба поля необязательны, отсюда **три вида аддонов**:
+Оба поля `mcp`/`skills` необязательны, отсюда **три вида аддонов**:
 
 | Вид | `provides` | Values |
 |---|---|---|
@@ -52,8 +58,21 @@ AD-086 (класс «внешние сервисы-надстройки») и AD
 Аддон **без сервиса** — полноценный кейс: Deployment/Service/PVC/Ingress не
 рендерятся, ресурсы ставит Job (файлы скиллов и инсталлятор при отсутствии образа
 берутся из ConfigMap). Установка идемпотентна (повторный `helm upgrade` обновляет
-конфиг, а не плодит дубликаты). Подробности — [docs/contract.md](./docs/contract.md)
-§4.1–4.2 и [docs/deployment.md](./docs/deployment.md) «Авто-установка ресурсов».
+конфиг, а не плодит дубликаты).
+
+**UI-панели аддона — `provides.ui`.** Аддон может отдать свои панели в рабочую
+область Synth: `basePath` + `panels[]` (`id`, `title`, `icon?`, `path`,
+`scope: 'global'|'project'|'session'`), плюс opt-in `singleTab`: одна кнопка аддона
+на рейке и одна вкладка `addon-<pack>`, где панели — точки входа/маршруты внутри
+неё (по умолчанию — вкладка на панель). UI раздаётся **через прокси Synth**
+`/api/v2/addons/<name>/ui/*` (свой origin и логин не нужны), адрес стенда
+`uiBaseUrl` задаёт ADMIN в Synth (в манифесте его нет); встраивание — `iframe` +
+`postMessage`-мост (`synth:hello` → `synth:context` → `synth:theme`) и три
+состояния окружения: `standalone`, `hosted`, `embedded`. Подробности —
+[docs/contract.md](./docs/contract.md) §4.2.
+
+Контракт и деплой — [docs/contract.md](./docs/contract.md) §4.1–4.3 и
+[docs/deployment.md](./docs/deployment.md) «Авто-установка ресурсов».
 
 ## Стек
 
@@ -88,7 +107,7 @@ TypeScript (strict, ESM, NodeNext), [pnpm workspaces](https://pnpm.io/workspaces
    - `packages/example-lib` → `packages/<ваша-библиотека>`, `package.json` →
      `@itphx/synth-addon-<ваша>-lib`; обновить импорт `workspace:*` в сервисе;
    - `synth.pack` → своё `name`, `host`, `contracts`, `description`,
-     **`provides`** (MCP/скиллы; нет ресурсов — уберите поле);
+     **`provides`** (MCP/скиллы/UI-панели; нет ресурсов — уберите поле);
    - префикс env `SYNTH_ADDON_*` → свой (например, `SYNTH_TG_*`);
    - Helm-чарт `charts/synth-addon` → `charts/<ваш-чарт>`, обновить `name` в
      `Chart.yaml` и `_helpers.tpl`.

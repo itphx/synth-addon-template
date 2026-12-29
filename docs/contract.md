@@ -59,6 +59,7 @@ Synth по тем же адресам, что и любой внешний кл�
 | **Внешние события (ingest)** | HTTP `POST /api/v2/events` | Приносить события в Synth (сообщения мессенджера, вебхуки) | Тело: `source`, `type`, `payload`, `identity`, `dedupKey` | `requireAuth` **или** API-ключ привязки `Authorization: Bearer synth_evt_…` |
 | **Привязки событий** | HTTP `/api/v2/events/bindings*` | Связать источник с сессией/проектом, выпустить ключи | `GET/POST/DELETE /events/bindings`; `POST /bindings/:id/keys`; `PATCH .../keys/:keyId`; `POST .../keys/:keyId/revoke` | `requireAuth` (чтение), `ADMIN`/`LEAD` (мутации) |
 | **Чтение событий (push)** | SSE `GET /api/v2/events`; WS `/ws/events` | Получать поток событий Synth в реальном времени | — | Требуют аутентификации (Bearer/сессия) |
+| **UI-панели аддона** | HTTP `/api/v2/addons/<name>/ui/*` (прокси Synth, same-origin) + `postMessage`-мост | Встроить свой UI в рабочую область Synth (вкладки `addon-panel`) | `provides.ui` манифеста (§4.2); `uiBaseUrl` — в Synth (ADMIN); мост `synth:hello` / `synth:context` / `synth:theme` | `requireAuth` (cookie сессии Synth); прокси добавляет `X-Synth-*` |
 
 Пояснения:
 
@@ -98,6 +99,10 @@ Synth по тем же адресам, что и любой внешний кл�
 - **Чтение событий.** SSE `GET /api/v2/events` и WS `/ws/events` требуют
   аутентификации; используйте их, если add-on'у нужно **реагировать** на события
   Synth, а не только приносить свои.
+- **UI-панели аддона.** Если у аддона есть собственный UI, он объявляется в
+  `provides.ui` (§4.2) и раздаётся **через прокси Synth** — свой origin и логин
+  не нужны; встраивание в рабочую область идёт `iframe`'ом с
+  `postMessage`-мостом (§4.2).
 
 > **Чего у add-on'а нет.** Хуки жизненного цикла (`pre_tool_use`, `session_start`,
 > …), `ToolRegistry`, `ProviderFactory`, UI-слоты и вообще любой доступ к процессу
@@ -178,7 +183,7 @@ Synth по тем же адресам, что и любой внешний кл�
 | `host` | Диапазон **совместимых версий Synth** (semver-range по версии ядра) |
 | `contracts` | Диапазоны версий используемых контрактов: `apiV2`, `events`, `mcp` |
 | `description` | Краткое описание |
-| `provides` | **Необязательно.** Что аддон ставит в Synth: MCP-сервер и/или скиллы (см. §4.1) |
+| `provides` | **Необязательно.** Что аддон ставит в Synth: MCP-сервер, скиллы и/или UI-панели (см. §4.1–4.3) |
 
 Правила:
 
@@ -195,13 +200,18 @@ Synth по тем же адресам, что и любой внешний кл�
 
 `provides` описывает **декларативные ресурсы** аддона, которые устанавливаются в
 инстанс Synth при деплое (авто-установка Helm-чарта, `autoInstall.enabled=true`;
-см. [deployment.md](./deployment.md) «Авто-установка ресурсов»). Оба поля
+см. [deployment.md](./deployment.md) «Авто-установка ресурсов»). Поля
 необязательны и независимы:
 
 ```json
 "provides": {
   "mcp": { "name": "<registry-name>", "transport": "http", "port": 7101, "path": "/mcp/{tenant}", "description": "…" },
-  "skills": [{ "name": "<skill-name>", "path": "skills/<skill-name>" }]
+  "skills": [{ "name": "<skill-name>", "path": "skills/<skill-name>" }],
+  "ui": {
+    "basePath": "/",
+    "singleTab": true,
+    "panels": [{ "id": "<panel-id>", "title": "…", "path": "/", "scope": "global" }]
+  }
 }
 ```
 
@@ -214,8 +224,189 @@ Synth по тем же адресам, что и любой внешний кл�
 | `provides.mcp.description` | Человекочитаемое описание сервера (попадает в блок `mcp.servers` промпта) |
 | `provides.skills[].name` | Имя скилла (AD-046): строчные латинские буквы/цифры, разделитель — дефис |
 | `provides.skills[].path` | Каталог скилла с `SKILL.md` (относительно корня репозитория) |
+| `provides.ui` | UI-панели аддона в рабочей области Synth: `basePath`, `panels[]`, `singleTab?` (подробно — §4.2) |
 
-### 4.2 Три вида аддонов
+### 4.2 UI-панели аддона и встраивание в Synth (addon UI embed)
+
+Аддон может отдать Synth собственные **UI-панели**: они открываются вкладками
+`addon-panel` в рабочей области Synth, а UI аддона раздаётся **через прокси
+Synth** (тот же origin) — свой origin и собственный логин аддону не нужны.
+
+#### Манифест: `provides.ui`
+
+```json
+"provides": {
+  "ui": {
+    "basePath": "/",
+    "singleTab": true,
+    "panels": [
+      { "id": "catalog", "title": "Каталог", "icon": "file-list", "path": "/", "scope": "global" },
+      { "id": "drafts", "title": "Черновики", "path": "/#/drafts", "scope": "project" }
+    ]
+  }
+}
+```
+
+| Поле | Смысл |
+|---|---|
+| `provides.ui.basePath` | Путь монтирования UI аддона на его хосте (по умолчанию `/`): прокси Synth форвардит `<basePath>/<остаток пути>` в `uiBaseUrl` аддона |
+| `provides.ui.panels[].id` | id панели: kebab-case (`a-z`, `0-9`, дефис), уникален в паке |
+| `provides.ui.panels[].title` | Подпись вкладки |
+| `provides.ui.panels[].icon` | Необязательно: имя иконки из реестра Synth либо SVG-путь внутри пака |
+| `provides.ui.panels[].path` | Путь внутри UI аддона (от `/`, без `..`, `//` и пробелов), например `/#/drafts` |
+| `provides.ui.panels[].scope` | `global` \| `project` \| `session` — какие id контекста получает панель (`projectId` — для `project`/`session`, `sessionId` — только для `session`) |
+| `provides.ui.singleTab` | Opt-in, по умолчанию `false`. `true` — Synth показывает **одну кнопку** аддона на рейке и держит **одну вкладку** `addon-<pack>`: панели становятся точками входа/маршрутами внутри одной вкладки, переход на другую панель меняет `addonPanelId` вкладки и перезагружает iframe по её `path`. `false` — вкладка на каждую панель (`addon-<pack>-<panel>`) |
+
+- В манифесте задаются только `basePath` и `panels[].path`; **`uiBaseUrl`** (адрес, по
+  которому реально работает UI аддона) — **не в манифесте**: это поле записи пака
+  в Synth, его задаёт **ADMIN** (`PUT /api/v2/packs/:name/ui-base-url` или поле
+  `uiBaseUrl` при установке пака). Один и тот же образ может быть подключён в
+  нескольких инстансах с разными `uiBaseUrl`.
+- Все URL страницы (ассеты, API-запросы, ссылки, редиректы) стройте **от
+  публичного префикса** — `X-Synth-Base` (он же `base` из `synth:context`), а не
+  от корня `/`: под прокси UI живёт по префиксу, в `standalone` — от своего
+  корня.
+
+#### Раздача UI: прокси Synth
+
+UI аддона раздаётся по префиксу `/api/v2/addons/<name>/ui/*` (same-origin с
+Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выставляет
+`X-Frame-Options` и не ставит собственных cookie.
+
+Заголовки, которые прокси Synth **добавляет** к запросу в аддон:
+
+| Заголовок | Смысл |
+|---|---|
+| `X-Synth-Proxy` | Всегда `1` — признак «запрос пришёл через прокси Synth» |
+| `X-Synth-User` | Пользователь Synth (`username`/`id`) |
+| `X-Synth-Roles` | Роли пользователя Synth (по ним аддон может выбирать уровень доступа, например `editor` / `viewer`) |
+| `X-Synth-Theme` | Тема Synth: `light` \| `dark` |
+| `X-Synth-Base` | Публичный префикс прокси, например `/api/v2/addons/<name>/ui` (без хвостового `/`) |
+
+Клиентские `Cookie`, `Authorization`, `Origin`, `Referer`, `Host` прокси **снимает**
+(вместо клиентского `Authorization` аддону может прийти `Bearer`-токен пака).
+
+Принимайте `X-Synth-*` **только** вместе с `X-Synth-Proxy: 1`; без него заголовки
+игнорируйте (fail-closed) — иначе их подделает прямой запрос мимо прокси.
+
+#### URL iframe
+
+```text
+<prefix>/<panel.path>?embed=1&theme=<light|dark>&device=<phone|tablet|desktop>[&projectId=<id>][&sessionId=<id>]
+```
+
+- `<prefix>` — префикс прокси (`/api/v2/addons/<name>/ui`), `panel.path` — из
+  манифеста (`projectId`/`sessionId` — по `scope` панели);
+- **`embed=1` — лишь подсказка для первой отрисовки** (например, «не рисовать
+  свой вход»), а **не доказательство встроенности**: тот же URL открывается в
+  новой вкладке. Настоящий признак встроенности — handshake моста (ниже).
+
+#### Мост `postMessage` v1
+
+| Сообщение | Направление | Поля |
+|---|---|---|
+| `synth:hello` | iframe → parent | `{ protocol: 1 }` — панель загрузилась и готова |
+| `synth:context` | parent → iframe | `{ host: 'synth', embedded: true, base, hostVersion?, theme, locale, device, projectId?, sessionId? }` |
+| `synth:theme` | parent → iframe | `{ theme }` — смена темы вживую |
+| `synth:toast` | iframe → parent | `{ text, level }` |
+| `synth:navigate` | iframe → parent | `{ kind: 'session' \| 'file' \| 'tab' \| 'project', id?, path? }` |
+| `synth:openExternal` | iframe → parent | `{ url }` — только `http(s)` |
+| `synth:resize` | iframe → parent | `{ height }` |
+
+Правила протокола:
+
+- **`synth:hello`** — после загрузки, `targetOrigin` — origin Synth:
+  `window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, window.location.origin)`.
+- **`synth:context`** — ответ Synth на `synth:hello`: `theme` — `light` \| `dark`,
+  `locale` — локаль Synth, `device` — `phone` \| `tablet` \| `desktop`,
+  `projectId`/`sessionId` — по `scope` панели, `base` — префикс прокси (например
+  `/api/v2/addons/<name>/ui`, **без** хвостового `/`), `host: 'synth'` и
+  `embedded: true` — признак хоста, `hostVersion` — версия Synth (необязательно).
+  Поля `host`/`embedded`/`base`/`hostVersion` добавлены аддитивно (v1):
+  неизвестные поля игнорируйте.
+- **`synth:theme`** — приходит при смене темы в UI Synth вживую (только после
+  `synth:hello`); перезагружать iframe для смены темы не нужно.
+- **Проверки на стороне аддона:** принимать сообщение только при
+  `event.source === window.parent` **и** `event.origin === window.location.origin`;
+  на стороне Synth — `event.source === iframe.contentWindow` **и**
+  `event.origin === window.location.origin`. Неизвестный/невалидный формат — молча
+  игнорировать.
+- Протокол v1 — без capability-системы; расширение **аддитивно**: новые
+  сообщения/поля не ломают существующих (неизвестное — не ошибка).
+
+#### Три состояния окружения аддона
+
+| Состояние | Признак | Что делает аддон |
+|---|---|---|
+| `standalone` | Автономный запуск (свой домен/корень, родителя нет) | Свой вход, своя тема |
+| `hosted` | Через прокси Synth, но **не** в iframe UI Synth (новая вкладка; родителя нет или handshake не состоялся) | Свой вход **не показываем**, при `401` — «нет доступа из Synth»; темы/Synth-хрома нет |
+| `embedded` | iframe в UI Synth, получен `synth:context` (handshake) | Тема/локаль/устройство/контекст (`projectId`, `sessionId`) из моста, `synth:theme` вживую, тосты/навигация — в Synth |
+
+- До получения `synth:context` (таймаут ~2 с) аддон считается `hosted`;
+  `embedded` — **только** после handshake.
+- Состояние удобно выставлять атрибутами на `<html>`: `data-synth-host="1"` (за
+  прокси Synth — `hosted` или `embedded`), `data-synth-embedded="1"` (handshake
+  прошёл), `data-theme` (`light` \| `dark`). Скрытие своего входного экрана — по
+  селектору `[data-synth-host="1"]`.
+
+#### Пример: мост без зависимостей
+
+```html
+<script>
+(function () {
+  var root = document.documentElement;
+  var EMBED_TIMEOUT_MS = 2000;
+  var inFrame = window.parent !== window;
+  var origin = window.location.origin;
+
+  function setState(state) {
+    root.setAttribute('data-synth-host', state === 'standalone' ? '0' : '1');
+    root.setAttribute('data-synth-embedded', state === 'embedded' ? '1' : '0');
+  }
+  function applyTheme(theme) {
+    if (theme !== 'light' && theme !== 'dark') return;
+    root.setAttribute('data-theme', theme);
+  }
+
+  // `embed=1` в query — подсказка первой отрисовки, не доказательство встроенности.
+  var hinted = new URLSearchParams(window.location.search).get('embed') === '1';
+  setState(inFrame || hinted ? 'hosted' : 'standalone');
+
+  // Родителя нет — моста нет: standalone или hosted в отдельной вкладке.
+  if (!inFrame) return;
+
+  // До `synth:context` считаем себя `hosted`; embedded — только после handshake.
+  var timer = setTimeout(function () { setState('hosted'); }, EMBED_TIMEOUT_MS);
+
+  window.addEventListener('message', function (event) {
+    // Доверяем только родителю и своему origin (под прокси iframe same-origin с Synth).
+    if (event.source !== window.parent) return;
+    if (event.origin !== origin) return;
+    var data = event.data || {};
+    if (data.type === 'synth:context') {
+      clearTimeout(timer);
+      setState('embedded');
+      applyTheme(data.theme);
+      // data.base — префикс прокси; data.locale, data.device, data.projectId, data.sessionId
+      return;
+    }
+    if (data.type === 'synth:theme') applyTheme(data.theme);
+  });
+
+  // Готовность: Synth ответит `synth:context`.
+  window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, origin);
+})();
+</script>
+```
+
+Отправка в Synth — только в состоянии `embedded`:
+
+```js
+window.parent.postMessage({ type: 'synth:toast', text: 'Сохранено', level: 'success' }, window.location.origin);
+window.parent.postMessage({ type: 'synth:navigate', kind: 'session', id: sessionId }, window.location.origin);
+```
+
+### 4.3 Три вида аддонов
 
 `provides` и `service.enabled` в чарте задают три валидных конфигурации:
 
@@ -230,6 +421,10 @@ Deployment/Service/PVC/Ingress не рендерятся. Если у аддон
 скиллов передаются через ConfigMap (`autoInstall.skillsFromConfigMap`), а
 инсталлятор — через ConfigMap (`autoInstall.scriptConfigMap`); подробности —
 [deployment.md](./deployment.md).
+
+`provides.ui` на вид аддона не влияет: UI раздаётся сервисом аддона (или любым
+хостингом по `uiBaseUrl`) и проксируется Synth — отдельных ресурсов чарта
+панели не требуют.
 
 
 ---
@@ -317,9 +512,15 @@ synth-addon-template/
 - [ ] **Compose/Helm.** `docker-compose.yml`, `charts/synth-addon`
       (`helm lint` + `helm template` зелёные).
 - [ ] **`provides`.** Ресурсы аддона описаны в `synth.pack` (`provides.mcp` /
-      `provides.skills`) или явно отсутствуют; имена совпадают с реальными
-      (имя MCP-сервера в реестре, имена скиллов), `path` MCP совпадает с
+      `provides.skills` / `provides.ui`) или явно отсутствуют; имена совпадают с
+      реальными (имя MCP-сервера в реестре, имена скиллов), `path` MCP совпадает с
       маршрутом сервиса.
+- [ ] **UI-панели (если есть).** `provides.ui` объявлен (`basePath`, `panels[]`,
+      при необходимости `singleTab`); UI работает от публичного префикса
+      (`X-Synth-Base`/`base`), не выставляет `X-Frame-Options` и не ставит своих
+      cookie, не показывает свой вход в `hosted`/`embedded`, реализует handshake
+      моста (`synth:hello` → `synth:context` → `synth:theme`) и не считает
+      `embed=1` доказательством встроенности.
 - [ ] **Авто-установка.** `helm template` для своего вида аддона (сервис+MCP+
       скиллы / без сервиса / только скиллы) рендерится без ошибок; hook-Job
       идемпотентен (повторный запуск не плодит дубликаты, инсталлятор

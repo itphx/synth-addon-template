@@ -59,6 +59,7 @@ Synth at the same addresses as any external client.
 | **External events (ingest)** | HTTP `POST /api/v2/events` | Bring events into Synth (messenger messages, webhooks) | Body: `source`, `type`, `payload`, `identity`, `dedupKey` | `requireAuth` **or** the binding API key `Authorization: Bearer synth_evt_…` |
 | **Event bindings** | HTTP `/api/v2/events/bindings*` | Link a source to a session/project, issue keys | `GET/POST/DELETE /events/bindings`; `POST /bindings/:id/keys`; `PATCH .../keys/:keyId`; `POST .../keys/:keyId/revoke` | `requireAuth` (read), `ADMIN`/`LEAD` (mutations) |
 | **Event reading (push)** | SSE `GET /api/v2/events`; WS `/ws/events` | Receive the Synth event stream in real time | — | Require authentication (Bearer/session) |
+| **Add-on UI panels** | HTTP `/api/v2/addons/<name>/ui/*` (Synth proxy, same-origin) + `postMessage` bridge | Embed your UI into the Synth workspace (tabs `addon-panel`) | `provides.ui` of the manifest (§4.2); `uiBaseUrl` — in Synth (ADMIN); bridge `synth:hello` / `synth:context` / `synth:theme` | `requireAuth` (Synth session cookie); the proxy adds `X-Synth-*` |
 
 Notes:
 
@@ -98,6 +99,10 @@ Notes:
 - **Event reading.** SSE `GET /api/v2/events` and WS `/ws/events` require
   authentication; use them if an add-on needs to **react** to Synth events,
   not just bring its own.
+- **Add-on UI panels.** If the add-on has a UI of its own, it is declared in
+  `provides.ui` (§4.2) and served **through the Synth proxy** — no own origin or
+  login needed; embedding into the workspace is an `iframe` with a
+  `postMessage` bridge (§4.2).
 
 > **What an add-on does not have.** Lifecycle hooks (`pre_tool_use`, `session_start`,
 > …), `ToolRegistry`, `ProviderFactory`, UI slots and in general any access to the
@@ -178,7 +183,7 @@ Compatibility with Synth is described by the **`synth.pack`** manifest in the re
 | `host` | The range of **compatible Synth versions** (a semver range over the core version) |
 | `contracts` | Version ranges of the contracts used: `apiV2`, `events`, `mcp` |
 | `description` | A short description |
-| `provides` | **Optional.** What the add-on installs into Synth: an MCP server and/or skills (see §4.1) |
+| `provides` | **Optional.** What the add-on installs into Synth: an MCP server, skills and/or UI panels (see §4.1–4.3) |
 
 Rules:
 
@@ -195,13 +200,18 @@ Rules:
 
 `provides` describes the **declarative resources** of the add-on that are installed into
 a Synth instance at deploy time (Helm chart auto-install, `autoInstall.enabled=true`;
-see [deployment.md](./deployment.md) "Auto-install of resources"). Both fields
+see [deployment.md](./deployment.md) "Auto-install of resources"). The fields
 are optional and independent:
 
 ```json
 "provides": {
   "mcp": { "name": "<registry-name>", "transport": "http", "port": 7101, "path": "/mcp/{tenant}", "description": "…" },
-  "skills": [{ "name": "<skill-name>", "path": "skills/<skill-name>" }]
+  "skills": [{ "name": "<skill-name>", "path": "skills/<skill-name>" }],
+  "ui": {
+    "basePath": "/",
+    "singleTab": true,
+    "panels": [{ "id": "<panel-id>", "title": "…", "path": "/", "scope": "global" }]
+  }
 }
 ```
 
@@ -214,8 +224,188 @@ are optional and independent:
 | `provides.mcp.description` | A human-readable server description (goes into the prompt's `mcp.servers` block) |
 | `provides.skills[].name` | The skill name (AD-046): lowercase Latin letters/digits, hyphen as the separator |
 | `provides.skills[].path` | The skill directory with `SKILL.md` (relative to the repository root) |
+| `provides.ui` | Add-on UI panels in the Synth workspace: `basePath`, `panels[]`, `singleTab?` (in detail — §4.2) |
 
-### 4.2 The three kinds of add-ons
+### 4.2 Add-on UI panels and embedding in Synth (addon UI embed)
+
+An add-on can expose its own **UI panels** to Synth: they open as `addon-panel` tabs
+in the Synth workspace, while the add-on UI is served **through the Synth proxy**
+(the same origin) — the add-on needs no own origin and no own login.
+
+#### Manifest: `provides.ui`
+
+```json
+"provides": {
+  "ui": {
+    "basePath": "/",
+    "singleTab": true,
+    "panels": [
+      { "id": "catalog", "title": "Catalog", "icon": "file-list", "path": "/", "scope": "global" },
+      { "id": "drafts", "title": "Drafts", "path": "/#/drafts", "scope": "project" }
+    ]
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `provides.ui.basePath` | Mount path of the add-on UI on its host (default `/`): the Synth proxy forwards `<basePath>/<rest of the path>` to the add-on `uiBaseUrl` |
+| `provides.ui.panels[].id` | Panel id: kebab-case (`a-z`, `0-9`, hyphen), unique in the pack |
+| `provides.ui.panels[].title` | Tab label |
+| `provides.ui.panels[].icon` | Optional: an icon name from the Synth registry or an SVG path inside the pack |
+| `provides.ui.panels[].path` | Path inside the add-on UI (from `/`, without `..`, `//` and spaces), for example `/#/drafts` |
+| `provides.ui.panels[].scope` | `global` \| `project` \| `session` — which context ids the panel receives (`projectId` — for `project`/`session`, `sessionId` — for `session` only) |
+| `provides.ui.singleTab` | Opt-in, `false` by default. `true` — Synth shows **one button** of the add-on on the rail and keeps **one tab** `addon-<pack>`: panels become entry points/routes inside that single tab, switching to another panel changes the tab `addonPanelId` and reloads the iframe at its `path`. `false` — a tab per panel (`addon-<pack>-<panel>`) |
+
+- The manifest declares only `basePath` and `panels[].path`; **`uiBaseUrl`** (the address
+  where the add-on UI actually runs) is **not a manifest field**: it is a field of the pack
+  record in Synth, set by **ADMIN** (`PUT /api/v2/packs/:name/ui-base-url` or the
+  `uiBaseUrl` field on pack install). The same image can be connected to
+  several instances with different `uiBaseUrl`.
+- Build every page URL (assets, API calls, links, redirects) **from the public prefix** —
+  `X-Synth-Base` (the same as `base` in `synth:context`) — not from the root `/`:
+  behind the proxy the UI lives under the prefix, in `standalone` — from its own root.
+
+#### Serving the UI: the Synth proxy
+
+The add-on UI is served under the prefix `/api/v2/addons/<name>/ui/*` (same-origin
+with Synth, `requireAuth` — Synth session cookie). The add-on does **not** set
+`X-Frame-Options` and does not set its own cookies.
+
+Headers the Synth proxy **adds** to the request to the add-on:
+
+| Header | Meaning |
+|---|---|
+| `X-Synth-Proxy` | Always `1` — the request came through the Synth proxy |
+| `X-Synth-User` | The Synth user (`username`/`id`) |
+| `X-Synth-Roles` | Roles of the Synth user (the add-on may derive its access level from them, for example `editor` / `viewer`) |
+| `X-Synth-Theme` | Synth theme: `light` \| `dark` |
+| `X-Synth-Base` | The public proxy prefix, for example `/api/v2/addons/<name>/ui` (no trailing `/`) |
+
+The proxy **strips** the client `Cookie`, `Authorization`, `Origin`, `Referer`, `Host`
+(instead of the client `Authorization`, the add-on may receive a `Bearer` token of the pack).
+
+Accept `X-Synth-*` **only** together with `X-Synth-Proxy: 1`; otherwise ignore the
+headers (fail-closed) — a direct request bypassing the proxy could forge them.
+
+#### iframe URL
+
+```text
+<prefix>/<panel.path>?embed=1&theme=<light|dark>&device=<phone|tablet|desktop>[&projectId=<id>][&sessionId=<id>]
+```
+
+- `<prefix>` — the proxy prefix (`/api/v2/addons/<name>/ui`), `panel.path` — from the
+  manifest (`projectId`/`sessionId` — according to the panel `scope`);
+- **`embed=1` is only a hint for the first render** (for example, “do not draw your
+  own login”), **not proof of embedding**: the very same URL opens in a new tab.
+  The real sign of embedding is the bridge handshake (below).
+
+#### `postMessage` bridge v1
+
+| Message | Direction | Fields |
+|---|---|---|
+| `synth:hello` | iframe → parent | `{ protocol: 1 }` — the panel is loaded and ready |
+| `synth:context` | parent → iframe | `{ host: 'synth', embedded: true, base, hostVersion?, theme, locale, device, projectId?, sessionId? }` |
+| `synth:theme` | parent → iframe | `{ theme }` — live theme change |
+| `synth:toast` | iframe → parent | `{ text, level }` |
+| `synth:navigate` | iframe → parent | `{ kind: 'session' \| 'file' \| 'tab' \| 'project', id?, path? }` |
+| `synth:openExternal` | iframe → parent | `{ url }` — `http(s)` only |
+| `synth:resize` | iframe → parent | `{ height }` |
+
+Protocol rules:
+
+- **`synth:hello`** — after load, `targetOrigin` — the Synth origin:
+  `window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, window.location.origin)`.
+- **`synth:context`** — the Synth answer to `synth:hello`: `theme` — `light` \| `dark`,
+  `locale` — the Synth locale, `device` — `phone` \| `tablet` \| `desktop`,
+  `projectId`/`sessionId` — according to the panel `scope`, `base` — the proxy prefix
+  (for example `/api/v2/addons/<name>/ui`, **without** a trailing `/`), `host: 'synth'` and
+  `embedded: true` — the host marker, `hostVersion` — the Synth version (optional).
+  The fields `host`/`embedded`/`base`/`hostVersion` are additive (v1):
+  ignore unknown fields.
+- **`synth:theme`** — delivered when the theme changes in the Synth UI live (only after
+  `synth:hello`); no iframe reload is needed for a theme change.
+- **Checks on the add-on side:** accept a message only when
+  `event.source === window.parent` **and** `event.origin === window.location.origin`;
+  on the Synth side — `event.source === iframe.contentWindow` **and**
+  `event.origin === window.location.origin`. An unknown/invalid format is silently
+  ignored.
+- Protocol v1 has no capability system; the extension is **additive**: new
+  messages/fields do not break the existing ones (an unknown one is not an error).
+
+#### Three add-on environment states
+
+| State | Sign | What the add-on does |
+|---|---|---|
+| `standalone` | Standalone run (own domain/root, no parent) | Own login, own theme |
+| `hosted` | Through the Synth proxy, but **not** in a Synth UI iframe (new tab; no parent or the handshake did not happen) | Do **not** show the own login; on `401` — “no access from Synth”; no theme/Synth chrome |
+| `embedded` | iframe in the Synth UI, `synth:context` received (handshake) | Theme/locale/device/context (`projectId`, `sessionId`) from the bridge, live `synth:theme`, toasts/navigation — into Synth |
+
+- Until `synth:context` arrives (timeout ~2 s) the add-on is considered `hosted`;
+  `embedded` — **only** after the handshake.
+- The state is conveniently exposed as attributes on `<html>`: `data-synth-host="1"` (behind
+  the Synth proxy — `hosted` or `embedded`), `data-synth-embedded="1"` (handshake
+  done), `data-theme` (`light` \| `dark`). Hide the own login screen via the
+  selector `[data-synth-host="1"]`.
+
+#### Example: a dependency-free bridge
+
+```html
+<script>
+(function () {
+  var root = document.documentElement;
+  var EMBED_TIMEOUT_MS = 2000;
+  var inFrame = window.parent !== window;
+  var origin = window.location.origin;
+
+  function setState(state) {
+    root.setAttribute('data-synth-host', state === 'standalone' ? '0' : '1');
+    root.setAttribute('data-synth-embedded', state === 'embedded' ? '1' : '0');
+  }
+  function applyTheme(theme) {
+    if (theme !== 'light' && theme !== 'dark') return;
+    root.setAttribute('data-theme', theme);
+  }
+
+  // `embed=1` in the query is a first-render hint, not proof of embedding.
+  var hinted = new URLSearchParams(window.location.search).get('embed') === '1';
+  setState(inFrame || hinted ? 'hosted' : 'standalone');
+
+  // No parent — no bridge: standalone, or hosted in a separate tab.
+  if (!inFrame) return;
+
+  // Until `synth:context` we consider ourselves `hosted`; embedded — only after the handshake.
+  var timer = setTimeout(function () { setState('hosted'); }, EMBED_TIMEOUT_MS);
+
+  window.addEventListener('message', function (event) {
+    // Trust only the parent and our own origin (behind the proxy the iframe is same-origin with Synth).
+    if (event.source !== window.parent) return;
+    if (event.origin !== origin) return;
+    var data = event.data || {};
+    if (data.type === 'synth:context') {
+      clearTimeout(timer);
+      setState('embedded');
+      applyTheme(data.theme);
+      // data.base — the proxy prefix; data.locale, data.device, data.projectId, data.sessionId
+      return;
+    }
+    if (data.type === 'synth:theme') applyTheme(data.theme);
+  });
+
+  // Ready: Synth answers with `synth:context`.
+  window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, origin);
+})();
+</script>
+```
+
+Sending to Synth — only in the `embedded` state:
+
+```js
+window.parent.postMessage({ type: 'synth:toast', text: 'Saved', level: 'success' }, window.location.origin);
+window.parent.postMessage({ type: 'synth:navigate', kind: 'session', id: sessionId }, window.location.origin);
+```
+
+### 4.3 The three kinds of add-ons
 
 `provides` and `service.enabled` in the chart define three valid configurations:
 
@@ -230,6 +420,10 @@ Deployment/Service/PVC/Ingress are not rendered. If the add-on has no image eith
 files are passed through a ConfigMap (`autoInstall.skillsFromConfigMap`), and
 the installer — through a ConfigMap (`autoInstall.scriptConfigMap`); details —
 [deployment.md](./deployment.md).
+
+`provides.ui` does not affect the kind of an add-on: the UI is served by the add-on
+service (or any host at `uiBaseUrl`) and proxied by Synth — the panels require no
+extra chart resources.
 
 
 ---
@@ -317,9 +511,15 @@ Before releasing an add-on, check:
 - [ ] **Compose/Helm.** `docker-compose.yml`, `charts/synth-addon`
       (`helm lint` + `helm template` green).
 - [ ] **`provides`.** The add-on resources are described in `synth.pack` (`provides.mcp` /
-      `provides.skills`) or explicitly absent; the names match the real ones
+      `provides.skills` / `provides.ui`) or explicitly absent; the names match the real ones
       (the MCP server name in the registry, the skill names), the MCP `path` matches the
       service route.
+- [ ] **UI panels (if any).** `provides.ui` is declared (`basePath`, `panels[]`,
+      `singleTab` when needed); the UI works from the public prefix
+      (`X-Synth-Base`/`base`), does not set `X-Frame-Options` and sets no own
+      cookies, does not show the own login in `hosted`/`embedded`, implements the
+      bridge handshake (`synth:hello` → `synth:context` → `synth:theme`) and does
+      not treat `embed=1` as proof of embedding.
 - [ ] **Auto-install.** `helm template` for your kind of add-on (service+MCP+
       skills / without a service / skills only) renders without errors; the hook Job
       is idempotent (a repeated run does not create duplicates, the installer is
