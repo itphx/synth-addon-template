@@ -59,7 +59,7 @@ Synth по тем же адресам, что и любой внешний кл�
 | **Внешние события (ingest)** | HTTP `POST /api/v2/events` | Приносить события в Synth (сообщения мессенджера, вебхуки) | Тело: `source`, `type`, `payload`, `identity`, `dedupKey` | `requireAuth` **или** API-ключ привязки `Authorization: Bearer synth_evt_…` |
 | **Привязки событий** | HTTP `/api/v2/events/bindings*` | Связать источник с сессией/проектом, выпустить ключи | `GET/POST/DELETE /events/bindings`; `POST /bindings/:id/keys`; `PATCH .../keys/:keyId`; `POST .../keys/:keyId/revoke` | `requireAuth` (чтение), `ADMIN`/`LEAD` (мутации) |
 | **Чтение событий (push)** | SSE `GET /api/v2/events`; WS `/ws/events` | Получать поток событий Synth в реальном времени | — | Требуют аутентификации (Bearer/сессия) |
-| **UI-панели аддона** | HTTP `/api/v2/addons/<name>/ui/*` (прокси Synth, same-origin) + `postMessage`-мост | Встроить свой UI в рабочую область Synth (вкладки `addon-panel`) | `provides.ui` манифеста (§4.2); `uiBaseUrl` — в Synth (ADMIN); мост `synth:hello` / `synth:context` / `synth:theme` | `requireAuth` (cookie сессии Synth); прокси добавляет `X-Synth-*` |
+| **UI-панели аддона** | HTTP `/api/v2/addons/<name>/ui/*` (прокси Synth) + `postMessage`-мост | Встроить свой UI в рабочую область Synth (вкладки `addon-panel`) | `provides.ui` манифеста (§4.2); `uiBaseUrl` — в Synth (ADMIN); мост `synth:hello` / `synth:context` (`token`) / `synth:theme` | `requireAuth` Synth на документе/статике; панельный токен (`Authorization: Bearer`) на `fetch()` из sandboxed-iframe; прокси добавляет `X-Synth-*` |
 
 Пояснения:
 
@@ -230,7 +230,13 @@ Synth по тем же адресам, что и любой внешний кл�
 
 Аддон может отдать Synth собственные **UI-панели**: они открываются вкладками
 `addon-panel` в рабочей области Synth, а UI аддона раздаётся **через прокси
-Synth** (тот же origin) — свой origin и собственный логин аддону не нужны.
+Synth** — свой origin и собственный логин аддону не нужны.
+
+Панель встраивается в `iframe` с атрибутом
+`sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"`
+— **без** `allow-same-origin`. У документа аддона поэтому **opaque origin**
+(`window.location.origin === 'null'`), а запросы из панели — **cross-origin**
+(нужен панельный токен и CORS, см. «Запросы из sandboxed-панели» ниже).
 
 #### Манифест: `provides.ui`
 
@@ -269,9 +275,13 @@ Synth** (тот же origin) — свой origin и собственный ло�
 
 #### Раздача UI: прокси Synth
 
-UI аддона раздаётся по префиксу `/api/v2/addons/<name>/ui/*` (same-origin с
-Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выставляет
-`X-Frame-Options` и не ставит собственных cookie.
+UI аддона раздаётся по префиксу `/api/v2/addons/<name>/ui/*` (origin Synth,
+`requireAuth` — cookie сессии Synth или панельный токен). **Начальный документ и
+статика** (HTML, JS, CSS, иконки) грузятся по URL прокси как навигация/подресурсы
+— с cookie сессии Synth, как раньше. А **`fetch()`/`XHR` из панели** идут уже
+cross-origin (opaque origin → `Origin: null`) и без cookie: с панельным токеном в
+`Authorization: Bearer <panel token>` и `credentials: 'omit'` (см. ниже). Аддон
+**не** выставляет `X-Frame-Options` и не ставит собственных cookie.
 
 Заголовки, которые прокси Synth **добавляет** к запросу в аддон:
 
@@ -306,7 +316,7 @@ Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выс�
 | Сообщение | Направление | Поля |
 |---|---|---|
 | `synth:hello` | iframe → parent | `{ protocol: 1 }` — панель загрузилась и готова |
-| `synth:context` | parent → iframe | `{ host: 'synth', embedded: true, base, hostVersion?, theme, locale, device, projectId?, sessionId? }` |
+| `synth:context` | parent → iframe | `{ host: 'synth', embedded: true, base, hostVersion?, theme, locale, device, projectId?, sessionId?, token? }` |
 | `synth:theme` | parent → iframe | `{ theme }` — смена темы вживую |
 | `synth:toast` | iframe → parent | `{ text, level }` |
 | `synth:navigate` | iframe → parent | `{ kind: 'session' \| 'file' \| 'tab' \| 'project', id?, path? }` |
@@ -315,32 +325,83 @@ Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выс�
 
 Правила протокола:
 
-- **`synth:hello`** — после загрузки, `targetOrigin` — origin Synth:
-  `window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, window.location.origin)`.
+- **`synth:hello`** — после загрузки; `targetOrigin` — origin Synth
+  (`window.location.origin`), а в sandboxed-документе (opaque origin `'null'`
+  адресовать нельзя — `postMessage` бросит `SyntaxError`) — `'*'`:
+  `var target = origin === 'null' ? '*' : origin; window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, target);`.
+  `'*'` здесь безопасен: получатель проверяет `event.source === iframe.contentWindow`,
+  а чужое окно подставить свой `window.parent` не может; в `'*'` не уходят ни
+  токен, ни данные пользователя — hello — лишь факт готовности.
 - **`synth:context`** — ответ Synth на `synth:hello`: `theme` — `light` \| `dark`,
   `locale` — локаль Synth, `device` — `phone` \| `tablet` \| `desktop`,
   `projectId`/`sessionId` — по `scope` панели, `base` — префикс прокси (например
   `/api/v2/addons/<name>/ui`, **без** хвостового `/`), `host: 'synth'` и
-  `embedded: true` — признак хоста, `hostVersion` — версия Synth (необязательно).
-  Поля `host`/`embedded`/`base`/`hostVersion` добавлены аддитивно (v1):
-  неизвестные поля игнорируйте.
+  `embedded: true` — признак хоста, `hostVersion` — версия Synth (необязательно),
+  **`token`** — короткоживущий (1 ч) **панельный токен** (строка; необязательное
+  поле). `synth:context` **может прийти несколько раз** — при продлении токена
+  хост присылает новый контекст с новым `token`: сохраняйте токен на **каждом**
+  `synth:context` (перезаписывайте). Поля `host`/`embedded`/`base`/`hostVersion`/`token`
+  добавлены аддитивно (v1): неизвестные поля игнорируйте.
 - **`synth:theme`** — приходит при смене темы в UI Synth вживую (только после
   `synth:hello`); перезагружать iframe для смены темы не нужно.
 - **Проверки на стороне аддона:** принимать сообщение только при
-  `event.source === window.parent` **и** `event.origin === window.location.origin`;
-  на стороне Synth — `event.source === iframe.contentWindow` **и**
-  `event.origin === window.location.origin`. Неизвестный/невалидный формат — молча
+  `event.source === window.parent`; **плюс** сверка origin — когда он не opaque:
+  `if (window.location.origin !== 'null' && event.origin !== window.location.origin) return;`
+  (в sandboxed-панели origin документа — `'null'`, а `event.origin` у сообщения от
+  родителя — его настоящий origin, поэтому сверка с `window.location.origin` там
+  невозможна; остаётся `event.source === window.parent`, подделать его нельзя).
+  На стороне Synth — `event.source === iframe.contentWindow` **и**
+  (`event.origin === 'null'` для sandboxed-панели **или** `event.origin === window.location.origin`).
+  Неизвестный/невалидный формат — молча
   игнорировать.
 - Протокол v1 — без capability-системы; расширение **аддитивно**: новые
   сообщения/поля не ломают существующих (неизвестное — не ошибка).
+
+#### Запросы из sandboxed-панели: панельный токен, `Authorization`, CORS
+
+В `embedded` (sandbox-iframe, opaque origin) документ аддона **не имеет** cookie
+сессии Synth и не может их получить (`credentials: 'omit'`): запросы к прокси идут
+**cross-origin** с `Origin: null`. Учётка — **панельный токен** из
+`synth:context.token`:
+
+| Что | Как |
+|---|---|
+| Токен | `synth:context.token` (строка, живёт 1 ч); хост продлевает его новым `synth:context` — сохраняйте на каждом |
+| Заголовок запроса | `Authorization: Bearer <token>` (только к своему префиксу прокси `<base>/…`) |
+| Cookie | `credentials: 'omit'` — без cookie (они всё равно не уйдут: документ cross-origin) |
+| Ответ прокси | CORS: `Access-Control-Allow-Origin: null`, включая preflight `OPTIONS` на `Authorization`/`Content-Type` |
+| Без токена | `standalone`/`hosted` (новая вкладка, same-origin с Synth) — токена нет, обычный `fetch` с cookie, никаких изменений |
+
+Пример хелпера (держите токен в переменной и обновляйте его в обработчике
+`synth:context`):
+
+```js
+var panelToken = '';
+function synthFetch(input, init) {
+  if (!panelToken) return fetch(input, init);           // standalone/hosted: cookie как раньше
+  var opts = Object.assign({}, init || {});
+  var headers = new Headers(opts.headers || {});
+  headers.set('Authorization', 'Bearer ' + panelToken);
+  opts.headers = headers;
+  opts.credentials = 'omit';
+  return fetch(input, opts);
+}
+
+// в обработчике message:
+if (data.type === 'synth:context' && typeof data.token === 'string' && data.token) panelToken = data.token;
+```
+
+- Адрес запроса — всегда от публичного префикса `<base>/…` (`X-Synth-Base`/`base`), а не `/…`.
+- Не копируйте токен в URL (`?token=`) и не кладите в `localStorage` (в sandboxed-документе он и так недоступен).
+- Срок жизни токена — 1 ч; на `401` обновите состояние от хоста (новый `synth:context` придёт сам), а не показывайте свой вход.
 
 #### Три состояния окружения аддона
 
 | Состояние | Признак | Что делает аддон |
 |---|---|---|
 | `standalone` | Автономный запуск (свой домен/корень, родителя нет) | Свой вход, своя тема |
-| `hosted` | Через прокси Synth, но **не** в iframe UI Synth (новая вкладка; родителя нет или handshake не состоялся) | Свой вход **не показываем**, при `401` — «нет доступа из Synth»; темы/Synth-хрома нет |
-| `embedded` | iframe в UI Synth, получен `synth:context` (handshake) | Тема/локаль/устройство/контекст (`projectId`, `sessionId`) из моста, `synth:theme` вживую, тосты/навигация — в Synth |
+| `hosted` | Через прокси Synth, но **не** в iframe UI Synth (новая вкладка; родителя нет или handshake не состоялся) | Свой вход **не показываем**, при `401` — «нет доступа из Synth»; темы/Synth-хрома нет; документ same-origin с Synth — запросы с cookie, без токена |
+| `embedded` | iframe в UI Synth, получен `synth:context` (handshake) | Тема/локаль/устройство/контекст (`projectId`, `sessionId`) из моста, `synth:theme` вживую, тосты/навигация — в Synth; запросы — `synthFetch` с панельным токеном (`Authorization` + `credentials: 'omit'`) |
 
 - До получения `synth:context` (таймаут ~2 с) аддон считается `hosted`;
   `embedded` — **только** после handshake.
@@ -357,7 +418,13 @@ Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выс�
   var root = document.documentElement;
   var EMBED_TIMEOUT_MS = 2000;
   var inFrame = window.parent !== window;
+  // В sandboxed-iframe (без allow-same-origin) origin документа — opaque, 'null'.
   var origin = window.location.origin;
+  var opaque = !origin || origin === 'null';
+  // Родителю: свой origin, а для opaque — '*' (адресовать 'null' нельзя;
+  // родитель проверяет event.source === iframe.contentWindow).
+  var target = opaque ? '*' : origin;
+  var panelToken = '';
 
   function setState(state) {
     root.setAttribute('data-synth-host', state === 'standalone' ? '0' : '1');
@@ -366,6 +433,16 @@ Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выс�
   function applyTheme(theme) {
     if (theme !== 'light' && theme !== 'dark') return;
     root.setAttribute('data-theme', theme);
+  }
+  // Запросы к своему префиксу прокси: в embedded — с панельным токеном и без cookie.
+  function synthFetch(input, init) {
+    if (!panelToken) return fetch(input, init);
+    var opts = Object.assign({}, init || {});
+    var headers = new Headers(opts.headers || {});
+    headers.set('Authorization', 'Bearer ' + panelToken);
+    opts.headers = headers;
+    opts.credentials = 'omit';
+    return fetch(input, opts);
   }
 
   // `embed=1` в query — подсказка первой отрисовки, не доказательство встроенности.
@@ -379,14 +456,17 @@ Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выс�
   var timer = setTimeout(function () { setState('hosted'); }, EMBED_TIMEOUT_MS);
 
   window.addEventListener('message', function (event) {
-    // Доверяем только родителю и своему origin (под прокси iframe same-origin с Synth).
+    // Доверяем только родителю; origin сверяем, когда он известен (не opaque).
     if (event.source !== window.parent) return;
-    if (event.origin !== origin) return;
+    if (!opaque && event.origin !== origin) return;
     var data = event.data || {};
     if (data.type === 'synth:context') {
       clearTimeout(timer);
       setState('embedded');
       applyTheme(data.theme);
+      // Панельный токен (короткоживущий): сохраняем на КАЖДОМ synth:context —
+      // хост присылает новый контекст при продлении.
+      if (typeof data.token === 'string' && data.token) panelToken = data.token;
       // data.base — префикс прокси; data.locale, data.device, data.projectId, data.sessionId
       return;
     }
@@ -394,16 +474,17 @@ Synth, `requireAuth` — cookie сессии Synth). Аддон **не** выс�
   });
 
   // Готовность: Synth ответит `synth:context`.
-  window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, origin);
+  window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, target);
 })();
 </script>
 ```
 
-Отправка в Synth — только в состоянии `embedded`:
+Отправка в Synth — только в состоянии `embedded` (и тем же `target`, что и
+`synth:hello`: `'*'` в sandboxed-панели, свой origin в обычном iframe):
 
 ```js
-window.parent.postMessage({ type: 'synth:toast', text: 'Сохранено', level: 'success' }, window.location.origin);
-window.parent.postMessage({ type: 'synth:navigate', kind: 'session', id: sessionId }, window.location.origin);
+window.parent.postMessage({ type: 'synth:toast', text: 'Сохранено', level: 'success' }, target);
+window.parent.postMessage({ type: 'synth:navigate', kind: 'session', id: sessionId }, target);
 ```
 
 ### 4.3 Три вида аддонов
@@ -520,7 +601,12 @@ synth-addon-template/
       (`X-Synth-Base`/`base`), не выставляет `X-Frame-Options` и не ставит своих
       cookie, не показывает свой вход в `hosted`/`embedded`, реализует handshake
       моста (`synth:hello` → `synth:context` → `synth:theme`) и не считает
-      `embed=1` доказательством встроенности.
+      `embed=1` доказательством встроенности. **Sandbox-iframe:** `synth:hello`
+      с `targetOrigin: '*'` при opaque origin, приём сообщений по
+      `event.source === window.parent`, все `fetch()` — через хелпер с
+      `Authorization: Bearer <token>` из `synth:context.token` и
+      `credentials: 'omit'` (без токена — обычный `fetch`), токен обновляется на
+      каждом `synth:context`.
 - [ ] **Авто-установка.** `helm template` для своего вида аддона (сервис+MCP+
       скиллы / без сервиса / только скиллы) рендерится без ошибок; hook-Job
       идемпотентен (повторный запуск не плодит дубликаты, инсталлятор

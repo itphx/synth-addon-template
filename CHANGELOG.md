@@ -28,6 +28,14 @@ the `host` field in [`synth.pack`](./synth.pack).
 - Community health files (contributing guide, code of conduct, security policy,
   support, changelog, third-party notices) and GitHub templates.
 
+### Changed
+
+- Контракт UI-панелей (`docs/contract.md` §4.2) под sandbox-iframe Synth
+  (без `allow-same-origin`, opaque origin): панельный токен из
+  `synth:context.token` (обновляется на каждом `synth:context`), `fetch()` с
+  `Authorization: Bearer` и `credentials: 'omit'`, CORS `Access-Control-Allow-Origin: null`,
+  `synth:hello` с `targetOrigin: '*'` при opaque origin, пример моста обновлён.
+
 ## [0.0.0] - 2026-10-12
 
 ### Added

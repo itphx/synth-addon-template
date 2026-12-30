@@ -66,7 +66,9 @@ hook-Job'ом (`autoInstall`) через референсный инсталля
 на рейке и одна вкладка `addon-<pack>`, где панели — точки входа/маршруты внутри
 неё (по умолчанию — вкладка на панель). UI раздаётся **через прокси Synth**
 `/api/v2/addons/<name>/ui/*` (свой origin и логин не нужны), адрес стенда
-`uiBaseUrl` задаёт ADMIN в Synth (в манифесте его нет); встраивание — `iframe` +
+`uiBaseUrl` задаёт ADMIN в Synth (в манифесте его нет); встраивание — `iframe`
+(sandbox без `allow-same-origin` — у документа аддона opaque origin, поэтому запросы идут
+с панельным токеном из `synth:context.token`: `Authorization: Bearer` + `credentials: 'omit'`) +
 `postMessage`-мост (`synth:hello` → `synth:context` → `synth:theme`) и три
 состояния окружения: `standalone`, `hosted`, `embedded`. Подробности —
 [docs/contract.md](./docs/contract.md) §4.2.

@@ -68,7 +68,9 @@ workspace: `basePath` + `panels[]` (`id`, `title`, `icon?`, `path`,
 on the rail and one tab `addon-<pack>`, where panels are entry points/routes inside
 it (by default — a tab per panel). The UI is served **through the Synth proxy**
 `/api/v2/addons/<name>/ui/*` (no own origin or login needed); the `uiBaseUrl`
-address is set by ADMIN in Synth (it is not in the manifest); embedding — an `iframe` +
+address is set by ADMIN in Synth (it is not in the manifest); embedding — an `iframe`
+(sandboxed without `allow-same-origin` — the add-on document has an opaque origin, so requests
+carry the panel token from `synth:context.token`: `Authorization: Bearer` + `credentials: 'omit'`) +
 the `postMessage` bridge (`synth:hello` → `synth:context` → `synth:theme`) and three
 environment states: `standalone`, `hosted`, `embedded`. Details —
 [docs/contract.md](./docs/en/contract.md) §4.2.

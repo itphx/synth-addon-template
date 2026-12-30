@@ -59,7 +59,7 @@ Synth at the same addresses as any external client.
 | **External events (ingest)** | HTTP `POST /api/v2/events` | Bring events into Synth (messenger messages, webhooks) | Body: `source`, `type`, `payload`, `identity`, `dedupKey` | `requireAuth` **or** the binding API key `Authorization: Bearer synth_evt_…` |
 | **Event bindings** | HTTP `/api/v2/events/bindings*` | Link a source to a session/project, issue keys | `GET/POST/DELETE /events/bindings`; `POST /bindings/:id/keys`; `PATCH .../keys/:keyId`; `POST .../keys/:keyId/revoke` | `requireAuth` (read), `ADMIN`/`LEAD` (mutations) |
 | **Event reading (push)** | SSE `GET /api/v2/events`; WS `/ws/events` | Receive the Synth event stream in real time | — | Require authentication (Bearer/session) |
-| **Add-on UI panels** | HTTP `/api/v2/addons/<name>/ui/*` (Synth proxy, same-origin) + `postMessage` bridge | Embed your UI into the Synth workspace (tabs `addon-panel`) | `provides.ui` of the manifest (§4.2); `uiBaseUrl` — in Synth (ADMIN); bridge `synth:hello` / `synth:context` / `synth:theme` | `requireAuth` (Synth session cookie); the proxy adds `X-Synth-*` |
+| **Add-on UI panels** | HTTP `/api/v2/addons/<name>/ui/*` (Synth proxy) + `postMessage` bridge | Embed your UI into the Synth workspace (tabs `addon-panel`) | `provides.ui` of the manifest (§4.2); `uiBaseUrl` — in Synth (ADMIN); bridge `synth:hello` / `synth:context` (`token`) / `synth:theme` | `requireAuth` Synth on the document/static; the panel token (`Authorization: Bearer`) on `fetch()` from the sandboxed iframe; the proxy adds `X-Synth-*` |
 
 Notes:
 
@@ -230,7 +230,14 @@ are optional and independent:
 
 An add-on can expose its own **UI panels** to Synth: they open as `addon-panel` tabs
 in the Synth workspace, while the add-on UI is served **through the Synth proxy**
-(the same origin) — the add-on needs no own origin and no own login.
+— the add-on needs no own origin and no own login.
+
+The panel is embedded into an `iframe` with the attribute
+`sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"`
+— **without** `allow-same-origin`. The add-on document therefore has an **opaque
+origin** (`window.location.origin === 'null'`), and requests from the panel are
+**cross-origin** (a panel token and CORS are required, see “Requests from the
+sandboxed panel” below).
 
 #### Manifest: `provides.ui`
 
@@ -268,9 +275,14 @@ in the Synth workspace, while the add-on UI is served **through the Synth proxy*
 
 #### Serving the UI: the Synth proxy
 
-The add-on UI is served under the prefix `/api/v2/addons/<name>/ui/*` (same-origin
-with Synth, `requireAuth` — Synth session cookie). The add-on does **not** set
-`X-Frame-Options` and does not set its own cookies.
+The add-on UI is served under the prefix `/api/v2/addons/<name>/ui/*` (Synth origin,
+`requireAuth` — the Synth session cookie or the panel token). **The initial document
+and static assets** (HTML, JS, CSS, icons) are loaded by the proxy URL as a
+navigation/subresources — with the Synth session cookie, as before. **`fetch()`/`XHR`
+from the panel**, however, are cross-origin (opaque origin → `Origin: null`) and
+cookieless: they carry the panel token in `Authorization: Bearer <panel token>` and
+`credentials: 'omit'` (see below). The add-on does **not** set `X-Frame-Options` and
+does not set its own cookies.
 
 Headers the Synth proxy **adds** to the request to the add-on:
 
@@ -305,7 +317,7 @@ headers (fail-closed) — a direct request bypassing the proxy could forge them.
 | Message | Direction | Fields |
 |---|---|---|
 | `synth:hello` | iframe → parent | `{ protocol: 1 }` — the panel is loaded and ready |
-| `synth:context` | parent → iframe | `{ host: 'synth', embedded: true, base, hostVersion?, theme, locale, device, projectId?, sessionId? }` |
+| `synth:context` | parent → iframe | `{ host: 'synth', embedded: true, base, hostVersion?, theme, locale, device, projectId?, sessionId?, token? }` |
 | `synth:theme` | parent → iframe | `{ theme }` — live theme change |
 | `synth:toast` | iframe → parent | `{ text, level }` |
 | `synth:navigate` | iframe → parent | `{ kind: 'session' \| 'file' \| 'tab' \| 'project', id?, path? }` |
@@ -314,32 +326,82 @@ headers (fail-closed) — a direct request bypassing the proxy could forge them.
 
 Protocol rules:
 
-- **`synth:hello`** — after load, `targetOrigin` — the Synth origin:
-  `window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, window.location.origin)`.
+- **`synth:hello`** — after load; `targetOrigin` — the Synth origin
+  (`window.location.origin`), and in a sandboxed document the opaque origin `'null'`
+  cannot be addressed (`postMessage` throws `SyntaxError`), so `'*'` is used:
+  `var target = origin === 'null' ? '*' : origin; window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, target);`.
+  `'*'` is safe here: the recipient checks `event.source === iframe.contentWindow`,
+  and a foreign window cannot fake its `window.parent`; nothing sensitive goes into
+  `'*'` — hello is merely a readiness signal.
 - **`synth:context`** — the Synth answer to `synth:hello`: `theme` — `light` \| `dark`,
   `locale` — the Synth locale, `device` — `phone` \| `tablet` \| `desktop`,
   `projectId`/`sessionId` — according to the panel `scope`, `base` — the proxy prefix
   (for example `/api/v2/addons/<name>/ui`, **without** a trailing `/`), `host: 'synth'` and
-  `embedded: true` — the host marker, `hostVersion` — the Synth version (optional).
-  The fields `host`/`embedded`/`base`/`hostVersion` are additive (v1):
-  ignore unknown fields.
+  `embedded: true` — the host marker, `hostVersion` — the Synth version (optional),
+  **`token`** — a short-lived (1 h) **panel token** (string, optional).
+  `synth:context` **may arrive more than once** — when the token is renewed the host
+  sends a new context with a new `token`: store the token on **every** `synth:context`
+  (overwrite it). The fields `host`/`embedded`/`base`/`hostVersion`/`token` are additive
+  (v1): ignore unknown fields.
 - **`synth:theme`** — delivered when the theme changes in the Synth UI live (only after
   `synth:hello`); no iframe reload is needed for a theme change.
 - **Checks on the add-on side:** accept a message only when
-  `event.source === window.parent` **and** `event.origin === window.location.origin`;
-  on the Synth side — `event.source === iframe.contentWindow` **and**
-  `event.origin === window.location.origin`. An unknown/invalid format is silently
-  ignored.
+  `event.source === window.parent`; **plus** an origin check — when the origin is not
+  opaque: `if (window.location.origin !== 'null' && event.origin !== window.location.origin) return;`
+  (in the sandboxed panel the document origin is `'null'`, while `event.origin` of a
+  parent message is the real parent origin, so comparing with `window.location.origin`
+  is impossible there; `event.source === window.parent` remains, and it cannot be
+  forged). On the Synth side — `event.source === iframe.contentWindow` **and**
+  (`event.origin === 'null'` for the sandboxed panel **or** `event.origin === window.location.origin`).
+  An unknown/invalid format is silently ignored.
 - Protocol v1 has no capability system; the extension is **additive**: new
   messages/fields do not break the existing ones (an unknown one is not an error).
+
+#### Requests from the sandboxed panel: the panel token, `Authorization`, CORS
+
+In `embedded` (sandboxed iframe, opaque origin) the add-on document has **no** Synth
+session cookie and cannot get one (`credentials: 'omit'`): requests to the proxy are
+**cross-origin** with `Origin: null`. The credential is the **panel token** from
+`synth:context.token`:
+
+| Item | How |
+|---|---|
+| Token | `synth:context.token` (string, lives 1 h); the host renews it with a new `synth:context` — store it every time |
+| Request header | `Authorization: Bearer <token>` (only to your own proxy prefix `<base>/…`) |
+| Cookies | `credentials: 'omit'` — no cookies (they would not be sent anyway: the document is cross-origin) |
+| Proxy response | CORS: `Access-Control-Allow-Origin: null`, including the preflight `OPTIONS` for `Authorization`/`Content-Type` |
+| Without a token | `standalone`/`hosted` (new tab, same-origin with Synth) — no token, a plain `fetch` with cookies, no changes |
+
+Example helper (keep the token in a variable and refresh it in the
+`synth:context` handler):
+
+```js
+var panelToken = '';
+function synthFetch(input, init) {
+  if (!panelToken) return fetch(input, init);           // standalone/hosted: cookies as before
+  var opts = Object.assign({}, init || {});
+  var headers = new Headers(opts.headers || {});
+  headers.set('Authorization', 'Bearer ' + panelToken);
+  opts.headers = headers;
+  opts.credentials = 'omit';
+  return fetch(input, opts);
+}
+
+// in the message handler:
+if (data.type === 'synth:context' && typeof data.token === 'string' && data.token) panelToken = data.token;
+```
+
+- Always build the request URL from the public prefix `<base>/…` (`X-Synth-Base`/`base`), not from `/…`.
+- Never put the token into the URL (`?token=`) or into `localStorage` (it is unavailable in a sandboxed document anyway).
+- The token lifetime is 1 h; on `401` refresh the state from the host (a new `synth:context` will arrive) rather than showing your own login.
 
 #### Three add-on environment states
 
 | State | Sign | What the add-on does |
 |---|---|---|
 | `standalone` | Standalone run (own domain/root, no parent) | Own login, own theme |
-| `hosted` | Through the Synth proxy, but **not** in a Synth UI iframe (new tab; no parent or the handshake did not happen) | Do **not** show the own login; on `401` — “no access from Synth”; no theme/Synth chrome |
-| `embedded` | iframe in the Synth UI, `synth:context` received (handshake) | Theme/locale/device/context (`projectId`, `sessionId`) from the bridge, live `synth:theme`, toasts/navigation — into Synth |
+| `hosted` | Through the Synth proxy, but **not** in a Synth UI iframe (new tab; no parent or the handshake did not happen) | Do **not** show the own login; on `401` — “no access from Synth”; no theme/Synth chrome; the document is same-origin with Synth — requests with cookies, no token |
+| `embedded` | iframe in the Synth UI, `synth:context` received (handshake) | Theme/locale/device/context (`projectId`, `sessionId`) from the bridge, live `synth:theme`, toasts/navigation — into Synth; requests go through `synthFetch` with the panel token (`Authorization` + `credentials: 'omit'`) |
 
 - Until `synth:context` arrives (timeout ~2 s) the add-on is considered `hosted`;
   `embedded` — **only** after the handshake.
@@ -356,7 +418,13 @@ Protocol rules:
   var root = document.documentElement;
   var EMBED_TIMEOUT_MS = 2000;
   var inFrame = window.parent !== window;
+  // In a sandboxed iframe (no allow-same-origin) the document origin is opaque, 'null'.
   var origin = window.location.origin;
+  var opaque = !origin || origin === 'null';
+  // To the parent: our own origin, and for an opaque one — '*' ('null' cannot be
+  // addressed; the parent checks event.source === iframe.contentWindow).
+  var target = opaque ? '*' : origin;
+  var panelToken = '';
 
   function setState(state) {
     root.setAttribute('data-synth-host', state === 'standalone' ? '0' : '1');
@@ -365,6 +433,16 @@ Protocol rules:
   function applyTheme(theme) {
     if (theme !== 'light' && theme !== 'dark') return;
     root.setAttribute('data-theme', theme);
+  }
+  // Requests to your own proxy prefix: in embedded — with the panel token, no cookies.
+  function synthFetch(input, init) {
+    if (!panelToken) return fetch(input, init);
+    var opts = Object.assign({}, init || {});
+    var headers = new Headers(opts.headers || {});
+    headers.set('Authorization', 'Bearer ' + panelToken);
+    opts.headers = headers;
+    opts.credentials = 'omit';
+    return fetch(input, opts);
   }
 
   // `embed=1` in the query is a first-render hint, not proof of embedding.
@@ -378,14 +456,17 @@ Protocol rules:
   var timer = setTimeout(function () { setState('hosted'); }, EMBED_TIMEOUT_MS);
 
   window.addEventListener('message', function (event) {
-    // Trust only the parent and our own origin (behind the proxy the iframe is same-origin with Synth).
+    // Trust only the parent; check the origin when it is known (not opaque).
     if (event.source !== window.parent) return;
-    if (event.origin !== origin) return;
+    if (!opaque && event.origin !== origin) return;
     var data = event.data || {};
     if (data.type === 'synth:context') {
       clearTimeout(timer);
       setState('embedded');
       applyTheme(data.theme);
+      // The panel token (short-lived): store it on EVERY synth:context —
+      // the host sends a new context when renewing.
+      if (typeof data.token === 'string' && data.token) panelToken = data.token;
       // data.base — the proxy prefix; data.locale, data.device, data.projectId, data.sessionId
       return;
     }
@@ -393,16 +474,17 @@ Protocol rules:
   });
 
   // Ready: Synth answers with `synth:context`.
-  window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, origin);
+  window.parent.postMessage({ type: 'synth:hello', protocol: 1 }, target);
 })();
 </script>
 ```
 
-Sending to Synth — only in the `embedded` state:
+Sending to Synth — only in the `embedded` state (and with the same `target` as
+`synth:hello`: `'*'` in the sandboxed panel, your own origin in a regular iframe):
 
 ```js
-window.parent.postMessage({ type: 'synth:toast', text: 'Saved', level: 'success' }, window.location.origin);
-window.parent.postMessage({ type: 'synth:navigate', kind: 'session', id: sessionId }, window.location.origin);
+window.parent.postMessage({ type: 'synth:toast', text: 'Saved', level: 'success' }, target);
+window.parent.postMessage({ type: 'synth:navigate', kind: 'session', id: sessionId }, target);
 ```
 
 ### 4.3 The three kinds of add-ons
@@ -519,7 +601,12 @@ Before releasing an add-on, check:
       (`X-Synth-Base`/`base`), does not set `X-Frame-Options` and sets no own
       cookies, does not show the own login in `hosted`/`embedded`, implements the
       bridge handshake (`synth:hello` → `synth:context` → `synth:theme`) and does
-      not treat `embed=1` as proof of embedding.
+      not treat `embed=1` as proof of embedding. **Sandboxed iframe:**
+      `synth:hello` with `targetOrigin: '*'` under an opaque origin, incoming
+      messages accepted by `event.source === window.parent`, every `fetch()`
+      goes through a helper with `Authorization: Bearer <token>` from
+      `synth:context.token` and `credentials: 'omit'` (no token — a plain `fetch`),
+      and the token is refreshed on every `synth:context`.
 - [ ] **Auto-install.** `helm template` for your kind of add-on (service+MCP+
       skills / without a service / skills only) renders without errors; the hook Job
       is idempotent (a repeated run does not create duplicates, the installer is

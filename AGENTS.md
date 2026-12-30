@@ -49,13 +49,24 @@
    Имена совпадают с реальными (реестр MCP, имена скиллов); `{tenant}` в `path` —
    единственное место подстановки среды.
 10. **UI аддона — через прокси Synth, не свой origin.** UI-панели встраиваются
-    `iframe`'ом под префиксом `/api/v2/addons/<name>/ui/*` (same-origin, `requireAuth`
-    Synth); аддон работает от публичного префикса (`X-Synth-Base`/`base` из моста),
-    не выставляет `X-Frame-Options`, не ставит своих cookie и не показывает свой вход
-    в состояниях `hosted`/`embedded`; встроенность — только по handshake моста
-    (`synth:hello` → `synth:context` → `synth:theme`), а не по `embed=1`. Три
-    состояния: `standalone` / `hosted` / `embedded` (до `synth:context`, ~2 с —
-    `hosted`). Контракт — [docs/contract.md](./docs/contract.md) §4.2.
+    `iframe`'ом с `sandbox="allow-scripts allow-forms allow-popups allow-modals
+    allow-downloads"` (**без** `allow-same-origin`) под префиксом
+    `/api/v2/addons/<name>/ui/*` (`requireAuth` Synth на документе/статике); у
+    документа аддона **opaque origin** (`'null'`), поэтому запросы `fetch()` из
+    панели идут cross-origin с панельным токеном. Аддон работает от публичного
+    префикса (`X-Synth-Base`/`base` из моста), не выставляет `X-Frame-Options`,
+    не ставит своих cookie и не показывает свой вход в состояниях
+    `hosted`/`embedded`; встроенность — только по handshake моста
+    (`synth:hello` → `synth:context` → `synth:theme`), а не по `embed=1`.
+    **Панельный токен** — `synth:context.token` (1 ч, хост продлевает новым
+    `synth:context` — сохранять на каждом): `fetch()` — с
+    `Authorization: Bearer <token>` и `credentials: 'omit'`, прокси отвечает CORS
+    `Access-Control-Allow-Origin: null`; без токена (`standalone`/`hosted` в новой
+    вкладке) — обычный same-origin `fetch` с cookie. `synth:hello` — в
+    `window.parent` (`window.parent !== window`), `targetOrigin` — свой origin, а
+    при opaque — `'*'` (адресовать `'null'` нельзя; родитель проверяет
+    `event.source`). Три состояния: `standalone` / `hosted` / `embedded` (до
+    `synth:context`, ~2 с — `hosted`). Контракт — [docs/contract.md](./docs/contract.md) §4.2.
 11. **Авто-установка — через чарт и идемпотентный инсталлятор.** Установка
     ресурсов в инстанс Synth — hook-Job чарта (`autoInstall` →
     `templates/install-job.yaml`) и `scripts/install-into-synth.mjs`; повторный
